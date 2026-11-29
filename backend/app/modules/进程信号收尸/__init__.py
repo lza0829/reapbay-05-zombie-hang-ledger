@@ -4,7 +4,9 @@
 1. 退出必须同票落退出账；态切为僵尸直至收割；
 2. 收割必须写收尸账并清僵尸态；半截失败闭；
 3. 孤儿过继到哨兵进程号 `1` 须可解释；
-4. 同进程并发退出与收割经 BEGIN IMMEDIATE 串行。
+4. 同进程并发退出与收割经 BEGIN IMMEDIATE 串行；
+5. 僵尸挂账（zh_hang 表臂）：退出与挂账证据同票，收尸闸只核 zh_hang，
+   缺证吐 HANG_REQUIRED 且不发收号；无证据僵尸禁止走进收割成功路径。
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+
+from app.modules import 僵尸挂账
 
 __all__ = [
     "口径名",
@@ -48,6 +52,7 @@ def 初始化(c: sqlite3.Connection) -> None:
         "INSERT OR IGNORE INTO 进程树(进程号,父进程号,名,态,信号掩码,入树时,更新时) "
         "VALUES('1','','哨兵','运行','','1970-01-01T00:00:00Z','1970-01-01T00:00:00Z')"
     )
+    僵尸挂账.初始化(c)
 
 
 @contextmanager
@@ -124,48 +129,70 @@ def 标记退出(c: sqlite3.Connection, 进程号: str, 退出码: int = 0) -> d
     if p["态"] == "僵尸":
         raise 收尸异常("已是僵尸")
     账号 = "EX-" + uuid.uuid4().hex[:10]
-    with 事务(c):
-        c.execute(
-            "UPDATE 进程树 SET 态='僵尸', 更新时=? WHERE 进程号=?",
-            (ts, 进程号),
-        )
-        c.execute(
-            "INSERT INTO 退出账(账号,进程号,退出码,退出时,说明) VALUES(?,?,?,?,?)",
-            (账号, 进程号, int(退出码), ts, ""),
-        )
-        c.execute(
-            "INSERT INTO 收割队列(僵尸进程号,入队时,状态) VALUES(?,?, '待收')",
-            (进程号, ts),
-        )
-        # 子进程过继到哨兵
-        kids = c.execute(
-            "SELECT 进程号 FROM 进程树 WHERE 父进程号=? AND 态 NOT IN ('已收')",
-            (进程号,),
-        ).fetchall()
-        for k in kids:
+    try:
+        with 事务(c):
+            # 事务内复查：抢锁后态可能已被并发退出改掉，双退出必须有一个失败闭。
+            态 = c.execute("SELECT 态 FROM 进程树 WHERE 进程号=?", (进程号,)).fetchone()["态"]
+            if 态 != "运行":
+                raise 收尸异常(f"态={态}，并发退出失败闭（退出与挂账均不落）")
             c.execute(
-                "UPDATE 进程树 SET 父进程号='1', 更新时=? WHERE 进程号=?",
-                (ts, k["进程号"]),
+                "UPDATE 进程树 SET 态='僵尸', 更新时=? WHERE 进程号=?",
+                (ts, 进程号),
             )
-    return {"ok": True, "账号": 账号, "进程号": 进程号, "态": "僵尸", "过继数": len(kids)}
+            c.execute(
+                "INSERT INTO 退出账(账号,进程号,退出码,退出时,说明) VALUES(?,?,?,?,?)",
+                (账号, 进程号, int(退出码), ts, ""),
+            )
+            c.execute(
+                "INSERT INTO 收割队列(僵尸进程号,入队时,状态) VALUES(?,?, '待收')",
+                (进程号, ts),
+            )
+            # 挂账证据与退出同票：此时态已切僵尸，BEFORE INSERT 触发器才放行。
+            挂账 = 僵尸挂账.写挂账(c, 进程号, 账号)
+            # 子进程过继到哨兵
+            kids = c.execute(
+                "SELECT 进程号 FROM 进程树 WHERE 父进程号=? AND 态 NOT IN ('已收')",
+                (进程号,),
+            ).fetchall()
+            for k in kids:
+                c.execute(
+                    "UPDATE 进程树 SET 父进程号='1', 更新时=? WHERE 进程号=?",
+                    (ts, k["进程号"]),
+                )
+    except RuntimeError as e:
+        # 退出事务中途失败：事务已整体回滚，进程回到运行态、无退出账、无挂账。
+        raise 收尸异常("退出事务中途失败已回滚，进程回到运行态：" + str(e)) from e
+    return {
+        "ok": True,
+        "账号": 账号,
+        "进程号": 进程号,
+        "态": "僵尸",
+        "过继数": len(kids),
+        "挂账号": 挂账["挂账号"],
+        "挂账哈希": 挂账["挂账哈希"],
+    }
 
 
 def 收割僵尸(c: sqlite3.Connection, 僵尸进程号: str, 收割方: str | None = None) -> dict:
     ts = 现在()
-    p = c.execute("SELECT * FROM 进程树 WHERE 进程号=?", (僵尸进程号,)).fetchone()
-    if p is None:
-        raise 收尸异常(f"进程 {僵尸进程号} 不在树")
-    if p["态"] != "僵尸":
-        raise 收尸异常(f"态={p['态']} 非僵尸，拒收割")
-    q = c.execute(
-        "SELECT * FROM 收割队列 WHERE 僵尸进程号=? AND 状态='待收'",
-        (僵尸进程号,),
-    ).fetchone()
-    if q is None:
-        raise 收尸异常("收割队列无待收行，失败闭")
-    谁 = 收割方 or (p["父进程号"] or "1")
-    收号 = "RP-" + uuid.uuid4().hex[:10]
+    # 全部权威检查放进 BEGIN IMMEDIATE 事务：退出与收割抢锁时后者失败闭。
     with 事务(c):
+        p = c.execute("SELECT * FROM 进程树 WHERE 进程号=?", (僵尸进程号,)).fetchone()
+        if p is None:
+            raise 收尸异常(f"进程 {僵尸进程号} 不在树")
+        if p["态"] != "僵尸":
+            raise 收尸异常(f"态={p['态']} 非僵尸，拒收割（抢锁失败闭）")
+        # 收尸闸唯一证据口：只核 zh_hang 未收行；缺证直接 HANG_REQUIRED，
+        # 此刻连收号都尚未生成——缺证绝不发收号、绝不走进收割成功路径。
+        挂 = 僵尸挂账.核闸(c, 僵尸进程号)
+        q = c.execute(
+            "SELECT * FROM 收割队列 WHERE 僵尸进程号=? AND 状态='待收'",
+            (僵尸进程号,),
+        ).fetchone()
+        if q is None:
+            raise 收尸异常("收割队列无待收行，失败闭")
+        谁 = 收割方 or (p["父进程号"] or "1")
+        收号 = "RP-" + uuid.uuid4().hex[:10]
         c.execute(
             "UPDATE 进程树 SET 态='已收', 更新时=? WHERE 进程号=?",
             (ts, 僵尸进程号),
@@ -178,7 +205,16 @@ def 收割僵尸(c: sqlite3.Connection, 僵尸进程号: str, 收割方: str | N
             "INSERT INTO 收尸账(收号,僵尸进程号,收割方,收割时,说明) VALUES(?,?,?,?,?)",
             (收号, 僵尸进程号, 谁, ts, ""),
         )
-    return {"ok": True, "收号": 收号, "僵尸进程号": 僵尸进程号, "收割方": 谁}
+        # 挂账行只标 reaped_at + 回填收号，禁止物理删除，留作对拍凭据。
+        僵尸挂账.标记已收(c, 僵尸进程号, 收号, ts)
+    return {
+        "ok": True,
+        "收号": 收号,
+        "僵尸进程号": 僵尸进程号,
+        "收割方": 谁,
+        "挂账号": 挂["挂账号"],
+        "挂账哈希": 挂["挂账哈希"],
+    }
 
 
 def 过继孤儿(c: sqlite3.Connection, 进程号: str, 新父: str = "1") -> dict:
@@ -219,6 +255,10 @@ def 校验收尸(c: sqlite3.Connection, 进程号: str | None = None) -> dict:
         if p is None or p["态"] != "僵尸":
             多队.append(q["僵尸进程号"])
     valid = len(幽灵) == 0 and len(多队) == 0
+    # 挂账对拍：挂账灯与这里的挂账有无结论同源、同跳变（都只读 zh_hang）。
+    挂 = 僵尸挂账.校验挂账(c)
+    挂账灯 = 挂["valid"] and len(挂["缺挂账僵尸"]) == 0
+    valid = valid and 挂["valid"]
     out = {
         "valid": valid,
         "口径": 口径名,
@@ -226,11 +266,13 @@ def 校验收尸(c: sqlite3.Connection, 进程号: str | None = None) -> dict:
         "待收数": len(待收),
         "幽灵僵尸无队": 幽灵,
         "队列无对应僵尸": 多队,
+        "挂账灯": 挂账灯,
+        "挂账对拍": 挂,
     }
     if 进程号:
-        out["焦点"] = dict(
-            c.execute("SELECT * FROM 进程树 WHERE 进程号=?", (进程号,)).fetchone() or {}
-        )
+        焦点 = c.execute("SELECT * FROM 进程树 WHERE 进程号=?", (进程号,)).fetchone()
+        out["焦点"] = dict(焦点) if 焦点 is not None else {}
+        out["焦点挂账证据"] = 僵尸挂账.证据(c, 进程号)
     return out
 
 
@@ -242,12 +284,15 @@ def 总览(c: sqlite3.Connection) -> dict:
         "已收": c.execute("SELECT COUNT(*) n FROM 进程树 WHERE 态='已收'").fetchone()["n"],
         "信号在途": c.execute("SELECT COUNT(*) n FROM 信号廊 WHERE 状态='已投递'").fetchone()["n"],
         "待收队列": c.execute("SELECT COUNT(*) n FROM 收割队列 WHERE 状态='待收'").fetchone()["n"],
+        "挂账未收": c.execute(
+            "SELECT COUNT(*) n FROM zh_hang WHERE reaped_at IS NULL"
+        ).fetchone()["n"],
         "空桩": c.execute("SELECT COUNT(*) n FROM 空桩").fetchone()["n"],
     }
 
 
 def 演示复位(c: sqlite3.Connection) -> dict:
-    from app.seed import STUBS, 建表
+    from app.seed import 建表
 
     c.executescript(建表)
     初始化(c)
@@ -260,7 +305,7 @@ def 演示复位(c: sqlite3.Connection) -> dict:
         "UPDATE 进程树 SET 态='运行', 父进程号='', 更新时=? WHERE 进程号='1'",
         (现在(),),
     )
-    for 名 in STUBS:
-        c.execute("INSERT OR IGNORE INTO 空桩(名,状态) VALUES(?, '空桩')", (名,))
+    # 挂账表复位（仅演示用；收割路径只标 reaped_at，禁止物理删除）。
+    僵尸挂账.复位(c)
     c.commit()
     return {"ok": True}

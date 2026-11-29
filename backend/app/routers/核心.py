@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
-from app.modules import 进程信号收尸
+from app.modules import 进程信号收尸, 僵尸挂账
 from app.seed import 现在
 
 api = APIRouter()
@@ -11,6 +11,14 @@ api = APIRouter()
 
 def 行(r):
     return dict(r) if r is not None else None
+
+
+def 缺证响应(e: 僵尸挂账.缺挂账) -> HTTPException:
+    # 缺证固定吐 HANG_REQUIRED（中文文案），由调用方抛出；此时未发收号。
+    return HTTPException(
+        status_code=409,
+        detail={"码": 僵尸挂账.缺挂账.码, "消息": str(e), "进程号": e.进程号},
+    )
 
 
 @api.get("/健康")
@@ -125,6 +133,27 @@ def 标记退出(body: 退出入):
         return 进程信号收尸.标记退出(c, body.进程号, body.退出码)
     except 进程信号收尸.收尸异常 as e:
         raise HTTPException(409, str(e)) from e
+    except 僵尸挂账.挂账异常 as e:
+        raise HTTPException(409, str(e)) from e
+    finally:
+        c.close()
+
+
+@api.get("/挂账")
+def 列挂账():
+    c = 连接()
+    try:
+        return 僵尸挂账.列表(c)
+    finally:
+        c.close()
+
+
+@api.get("/hang/proof/{pid}")
+def 挂账证据(pid: str):
+    """只读证据口：回进程号、挂账有无、树态、valid（哈希现算核验）。"""
+    c = 连接()
+    try:
+        return 僵尸挂账.证据(c, pid)
     finally:
         c.close()
 
@@ -155,6 +184,9 @@ def 收割(body: 收割入):
     c = 连接()
     try:
         return 进程信号收尸.收割僵尸(c, body.僵尸进程号, body.收割方)
+    except 僵尸挂账.缺挂账 as e:
+        # 缺证：HANG_REQUIRED、中文文案、不发收号、不走进收割成功路径。
+        raise 缺证响应(e) from e
     except 进程信号收尸.收尸异常 as e:
         raise HTTPException(409, str(e)) from e
     finally:
@@ -209,6 +241,8 @@ def 演示收割():
         else:
             zpid = z["进程号"]
         return 进程信号收尸.收割僵尸(c, zpid)
+    except 僵尸挂账.缺挂账 as e:
+        raise 缺证响应(e) from e
     except 进程信号收尸.收尸异常 as e:
         raise HTTPException(409, str(e)) from e
     finally:

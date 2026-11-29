@@ -225,3 +225,34 @@ input {
   padding: 0.4rem 0.65rem;
   min-width: 7rem;
 }
+
+/* 挂账灯：与收尸验核证里的挂账有无同源同跳变 */
+.灯 {
+  display: inline-block;
+  padding: 0.12rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-family: var(--body);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.灯.亮 {
+  color: var(--ok);
+  border-color: var(--ok);
+  box-shadow: 0 0 0.35rem rgba(93, 206, 160, 0.45);
+}
+.灯.亮::before {
+  content: "● ";
+}
+.灯.灭 {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+.灯.灭::before {
+  content: "○ ";
+}
+.拒码 {
+  border-color: var(--bad);
+  color: var(--bad);
+  font-weight: 600;
+}
